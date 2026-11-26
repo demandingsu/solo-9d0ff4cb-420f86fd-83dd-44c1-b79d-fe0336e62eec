@@ -5,6 +5,12 @@
 自动排名、半决赛对阵、按场记分、球台对调、撤场封存、同两人重新配对、旧页面交分裁决，
 并在两场现行半决赛都有比分后才显示决赛选手（另附轻量决赛/冠军）。
 
+**另含小组赛“志愿裁判换班页” `/swaps`**：组织者先填六场当天起止时间与初始裁判，
+再按场登记裁判想换去的比赛；系统自动找出能接成一圈的申请并列出谁接哪场。
+确认一组时按换班后分工核对全六场时间，遇到同裁判时间重叠、组内申请自列出后被改过、
+或组内已有场次录了比分，就整组退回、原分工不变；通过后原子更新各场裁判，
+并撤下所有以这些场次为换出/换入对象的申请。
+
 ---
 
 ## 1. 快速开始
@@ -37,11 +43,15 @@ python wsgi.py
 
 ```bash
 pip install pytest
-pytest -q                                   # 15 个行为测试
+pytest -q                                   # 32 个行为测试（原 15 + 换班 17）
 
 # 先起服务，再跑纯标准库黑盒剧本（对调球台 + 撤场重配 + 旧页交分）
 DB_PATH=/tmp/trial.db gunicorn --bind 127.0.0.1:5555 --preload wsgi:app &
 python scripts/e2e_trial.py http://127.0.0.1:5555
+
+# 换班专题黑盒剧本（已有比分退回 + 三人换班 + 陈旧申请 + 时间重叠，32 项检查）
+DB_PATH=/tmp/swap.db gunicorn --bind 127.0.0.1:5566 --preload wsgi:app &
+python scripts/e2e_swap_trial.py http://127.0.0.1:5566
 ```
 
 ---
@@ -95,9 +105,11 @@ python scripts/e2e_trial.py http://127.0.0.1:5555
 | 页面 | 地址 |
 |---|---|
 | 裁判台（排名 + 六场整表 + 球台 + 决赛选手） | `GET /` |
+| **志愿裁判换班页（赛程/初始裁判 + 申请 + 成圈确认）** | **`GET /swaps`**（别名 `/referee-swaps`） |
 | 某场次的固定“旧页面”（active 可记分；withdrawn 封存/提示刷新/重配） | `GET /matches/<id>` |
 | 历史对阵与撤场记录、通用重新配对 | `GET /history` |
 | 完整 JSON 状态 | `GET /api/state` |
+| 换班看板 JSON（赛程 + 申请 + 圈 + 令牌 + 预检冲突） | `GET /api/swaps` |
 | 健康检查 | `GET /healthz` |
 
 主要写接口（表单与 JSON 同源；`/api/...` 返回 JSON，表单提交走 PRG 跳转/错误页）：
@@ -112,6 +124,10 @@ python scripts/e2e_trial.py http://127.0.0.1:5555
 | 撤下对阵 | `POST /matches/<id>/withdraw` | `POST /api/matches/<id>/withdraw` |
 | 原班两人重新配对 | `POST /matches/<id>/re-pair`（兼容别名 `/repait`） | `POST /api/matches/<id>/repait` |
 | 任意两人新建配对 | `POST /pairings` | 同名，JSON |
+| 保存六场时间/初始裁判（整表，原子校验） | `POST /swaps/schedule`（字段 `start_<id>`/`end_<id>`/`referee_<id>`） | `POST /api/swaps/schedule`，body `{"schedule":{"1":{"start":"09:00","end":"09:40","referee":"张裁"}, …}}` |
+| 按场登记/更新“想换去的比赛” | `POST /swaps/requests`（`source_match_id`,`target_match_id`） | `POST /api/swaps/requests` |
+| 撤下某场现行换班申请 | `POST /swaps/requests/<sourceId>/cancel` | 同名（JSON 可 `Accept: application/json`） |
+| 确认一组成圈换班（整组核对/原子更新+清扫） | `POST /swaps/confirm`（`nodes=1,3,5`,`token`） | `POST /api/swaps/confirm`，body `{"nodes":[1,3,5],"token":"…"}` |
 
 另提供语义别名 `POST /semifinals/<id>/score`、`POST /semifinal/<id>/score`、`POST /swap-tables`。
 
@@ -175,3 +191,102 @@ python scripts/e2e_trial.py http://127.0.0.1:5555
 - 决赛/冠军为轻量加分项；未做季军赛、签表导出、打印海报、CSV 导出等。
 - 没有浏览器级/视觉自动化测试（环境无 Playwright/Node 测试链），页面为服务端渲染，
   仅含确认框等少量原生 JS；未做多语言（仅中文）。
+
+---
+
+## 6. 增量交付：小组赛“志愿裁判换班页”
+
+### 6.1 用法与页面（`GET /swaps`，顶栏“志愿裁判换班”）
+
+1. **① 六场时间与初始裁判**：一张整表为既有六场小组赛填开始/结束时间（`<input type="time">`，
+   24 小时制 `HH:MM`）和现任裁判姓名。整表提交、原子校验：姓名非空（≤40 字）、
+   时间合法、结束必须晚于开始；任一场不合法则全部不入库并回显已填内容。
+2. **② 按场登记/更新申请**：每张场次卡片选择“想换去”的另一场并提交；同一场再提交即更新，
+   每场至多一条现行申请（DB 部分唯一索引 `uq_active_swap_source` 兜底），也可手动撤下。
+3. **③ 能接成一圈的申请**：申请图每点出度 ≤ 1，`app/swaps.py::find_cycles` 找出全部有向圈
+   （2 人对换、3 人或多人轮换、多个独立圈可并存；挂向圈的“尾巴”不会误入圈；自环忽略）。
+   每个圈列出链 `第1场 → 第3场 → 第5场 → 第1场` 与“**谁接哪场**”
+   （第 3 场由现第 1 场裁判接手……），并附时间/比分预检提示和确认按钮。
+4. **确认其中一组**：表单带上圈场次 `nodes` 与该组申请的摘要令牌 `token`。
+
+### 6.2 确认时的三条整组退回规则（`app/swaps.py::confirm_cycle`）
+
+确认在 `BEGIN IMMEDIATE` 事务内按同一 DB 快照核对，任一不过即回滚，**原裁判分工与全部申请原样保留**：
+
+1. **申请陈旧**：服务器重算圈边与令牌。令牌覆盖组内每条 active 申请的
+   `id / source→target / version`；页面列出后只要组内申请被更新（`version+1`）、
+   撤下、删改，即使改回原目标（版本号已涨）或令牌不对，都返回
+   **HTTP 409 `swap_cycle_stale`**，HTML 页渲染红色“整组退回”提示。
+2. **组内已有比分**：圈中任一场 `group_matches.score1/score2` 非空即
+   **409 `group_has_score`**（比分可由现有整表/JSON 接口在列出后录入，确认时实时查库）。
+3. **换班后时间重叠**：先在内存里执行轮换得到**全六场**的新分工（圈外场次不动），
+   再按裁判姓名归组、两两做半开区间重叠判定
+   （`start_a < end_b and start_b < end_a`；`10:00` 结束与 `10:00` 开始背靠背**不算**重叠）。
+   同一裁判若有两场重叠即 **409 `time_overlap`**，错误信息点名裁判与两场时间。
+   六场时间/裁判未填完整时无法核对，返回 `schedule_incomplete` 同样整组退回。
+
+全部通过后，在**同一事务**里：按旧分工统一轮换更新各场 `group_schedule.referee`
+（时间不动），并把**所有** `source_match_id` 或 `target_match_id` 落在圈组场次集合内的
+active 申请置为 `status='withdrawn', withdraw_reason='cycle_confirmed'`
+（包括圈外指向圈内场次的“尾巴”申请；记录不物理删除，页面底部审计表可查）。
+
+### 6.3 存储与兼容（现有 Docker Compose 无需改动）
+
+- 新增两张表（`app/db.py` 的 `SCHEMA`，启动时 `CREATE TABLE IF NOT EXISTS` 自动迁移）：
+  - `group_schedule(group_match_id PK, start_time, end_time, referee, created_at, updated_at)`
+  - `swap_requests(id PK, source_match_id, target_match_id, status active/withdrawn,
+    version, withdraw_reason, created_at, updated_at, withdrawn_at)`
+  - 外加“每换出场至多一条 active”的部分唯一索引与按换入场清扫用的部分索引。
+- Dockerfile 是 `COPY app ./app`，新模块/模板随目录进镜像；`docker-compose.yml`、
+  命名卷、入口初始化均不变。**旧命名卷数据库重启后会自动补建新表，六场/球员/半决赛数据不丢**
+  （已用 `git HEAD` 旧代码建库再启新代码实测，见下）。
+
+### 6.4 本次实际核对 / 试跑结果（本环境真实执行）
+
+环境说明：沙箱内**仍无 docker / compose 二进制和守护进程 socket**（`docker: command not found`、
+`/var/run/docker.sock` 不存在），因此无法在这里真正 `docker compose up --build`。
+按 README 既有兜底方式，用与镜像完全相同的 gunicorn 命令
+（`--workers 2 --threads 4 --preload`，Python 3.11；镜像为 3.12-slim，代码均为兼容语法）
++ 文件 SQLite 真实起服验证；并静态解析校验了 `docker-compose.yml`。
+
+- ✅ `python -m pytest -q`：**32 passed**（原 15 个行为测试全绿，无回归；
+  新增 `tests/test_swaps.py` **17 个**：页面六行、整表校验原子性、JSON 局部 upsert、
+  成圈纯算法含双圈/尾巴/自环、三人圈列出与轮换+清扫 4 条、HTML 表单 302、二人对换、
+  申请更新版本号、错令牌/列出后改动/改回原值/撤下均 `swap_cycle_stale`、
+  **确认前录比分 `group_has_score` 且 HTML 409 提示**、
+  **换班后重叠 `time_overlap` 且分工/申请保留**、背靠背不算重叠、赛程不全 `schedule_incomplete`）。
+- ✅ `python scripts/e2e_swap_trial.py http://127.0.0.1:5577`（**2 worker gunicorn + 文件 SQLite**）：
+  **32 项黑盒检查全部通过**，完整实跑题目点名的两件事：
+  - **确认前已有比分**：建好 `1→3→5→1` 三人圈并列出“M3=张裁、M5=王裁、M1=钱裁”后，
+    先经现有 `POST /api/groups/scores` 给第 3 场录 3:1；确认收到 **409 `group_has_score`**，
+    M3 仍是王裁、三条申请和圈都还在；HTML 表单同样 409 并显示“已经录入了比分”。
+  - **三人换班成功**：清比分后补一条圈外 `2→3`，确认返回 200 且一次撤下 **4** 条申请；
+    M1/M3/M5 裁判正确轮换为钱裁/张裁/王裁，M2/M4/M6 不变；现行申请与圈清空，
+    4 条记录均为 `withdrawn / cycle_confirmed`（可审计，非删除）。
+  - 同剧本另实测：列出后把 `2→4` 改成 `2→6`，旧令牌确认 **409 `swap_cycle_stale`**；
+    王双兼 M1/M4、M1 申请去 M3（09:30–10:30 与 M4 10:15–11:15 重叠）时，
+    预检先提示、确认 **409 `time_overlap`**，M3 仍李裁、申请保留。
+- ✅ 原 `python scripts/e2e_trial.py http://127.0.0.1:5555`（2 worker + 独立文件库）：
+  **原 32 项黑盒检查仍全部通过**，新功能未影响裁判台主流程。
+- ✅ **旧库迁移实测**：用 `git worktree` 取 `HEAD` 旧代码建出仅含
+  `players/group_matches/matches` 的库（6 场），再用新代码启动：`/api/swaps` 200、
+  旧六场与 2 场半决赛都在，新两表自动建好，三人换班确认 200 且 M3 裁判正确更新。
+- ✅ 所有 Python 文件 `py_compile` 通过；试跑期间三个 gunicorn 实例日志无 traceback / 500；
+  自定义 404 页、`/swaps` 各状态（含成功后审计表、阻挡圈卡片）服务端渲染正常。
+- ✅ PyYAML 解析 `docker-compose.yml` 通过；`.dockerignore` 不排除 `app/` 内新文件，
+  现有 Compose 可直接 `docker compose up --build`（首次构建仍取决于本机 Docker 与网络）。
+
+### 6.5 余项 / 已知边界（换班增量）
+
+- ⚠️ 本沙箱无 Docker，未能实跑 `docker compose build/up`；已用镜像同款 gunicorn 命令
+  在本机完整黑盒验证，并验证了旧卷库自动迁移。有 Docker 的机器上首次构建仍可能遇到
+  拉取 `python:3.12-slim` / pip 网络问题。
+- “同一裁判”以**去除空白后的姓名完全一致**判定，没有独立裁判账号/重名合并；
+  未做裁判登录与权限（与全站“内网裁判台，拿到页面即可操作”的定位一致）。
+- 时间只精确到分钟、按当天单一日期处理，不支持跨日/跨时区；重叠按半开区间判定，
+  背靠背不冲突，也未引入场地（球台）周转时间缓冲。
+- 令牌是申请行内容摘要（无状态、不入库快照），能可靠发现“组内申请被改过”；
+  但不追踪赛程时间/裁判姓名本身的事后修改——按需求，确认时始终以库里最新赛程做时间核对。
+- 申请撤下保留审计行，但没有独立的“换班历史/统计”页（仅 `/swaps` 底部折叠审计表与 JSON）。
+- 未做浏览器视觉/交互自动化；页面为服务端渲染 + 原生表单，确认按钮无 `confirm()` 弹窗，
+  避免自动化浏览器默认取消对话框。

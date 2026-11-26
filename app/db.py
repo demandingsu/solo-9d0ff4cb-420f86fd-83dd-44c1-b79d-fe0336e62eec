@@ -66,6 +66,41 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_active_pair
 CREATE UNIQUE INDEX IF NOT EXISTS uq_active_table
     ON matches(round, table_no)
     WHERE status = 'active' AND table_no IS NOT NULL;
+
+-- 六场小组赛当天的时间安排与现任志愿裁判。
+-- 组织者先整表填写；换班确认时只更新 referee，起止时间保持不变。
+CREATE TABLE IF NOT EXISTS group_schedule (
+    group_match_id INTEGER PRIMARY KEY REFERENCES group_matches(id),
+    start_time     TEXT,                          -- 'HH:MM'（24 小时制）
+    end_time       TEXT,                          -- 'HH:MM'
+    referee        TEXT,                          -- 现任裁判姓名（同名即同一人）
+    created_at     TEXT    NOT NULL,
+    updated_at     TEXT
+);
+
+-- 志愿裁判换班申请：source_match_id 的现任裁判想去 target_match_id 那场。
+-- 每场至多一条 active 申请（按场“登记或更新”）；确认成圈后相关申请
+-- 被置为 withdrawn 而不是物理删除，保留可追溯性与并发核对依据。
+CREATE TABLE IF NOT EXISTS swap_requests (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_match_id INTEGER NOT NULL REFERENCES group_matches(id), -- 换出场
+    target_match_id INTEGER NOT NULL REFERENCES group_matches(id), -- 换入场
+    status          TEXT    NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active', 'withdrawn')),
+    version         INTEGER NOT NULL DEFAULT 1,  -- 每次实质更新 +1，供页面列出后的陈旧核对
+    withdraw_reason TEXT,                         -- manual / cycle_confirmed
+    created_at      TEXT    NOT NULL,
+    updated_at      TEXT,
+    withdrawn_at    TEXT
+);
+
+-- 同一场（换出方）至多一条现行申请
+CREATE UNIQUE INDEX IF NOT EXISTS uq_active_swap_source
+    ON swap_requests(source_match_id) WHERE status = 'active';
+
+-- 确认成圈时要按 target_match_id 清扫所有指向这些场次的申请
+CREATE INDEX IF NOT EXISTS idx_swap_active_target
+    ON swap_requests(target_match_id) WHERE status = 'active';
 """
 
 # 内置六名球员与抽签号（抽签号全局唯一，升序即小号在前）

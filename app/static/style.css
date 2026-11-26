@@ -270,3 +270,65 @@ input[type="number"]:focus, select:focus {
   .vs-player { justify-content: center; }
   .topbar-inner { justify-content: center; text-align: center; }
 }
+
+/* ------------------------------------------------------------------ */
+/* 志愿裁判换班页                                                       */
+/* ------------------------------------------------------------------ */
+.page-title { margin: 0 0 6px; font-size: 1.5rem; color: var(--green-900); }
+.inline-h3 { display: inline; cursor: pointer; }
+.table-wrap { overflow-x: auto; }
+
+.schedule-table input[type="time"],
+.schedule-table input[type="text"] {
+  border: 1.5px solid var(--line); border-radius: 10px;
+  padding: 7px 9px; font-size: .92rem; background: #fff; color: var(--ink-900);
+  width: auto;
+}
+.schedule-table input[type="text"] { min-width: 150px; }
+.schedule-table input:focus {
+  outline: none; border-color: var(--green-600);
+  box-shadow: 0 0 0 3px rgba(18,138,102,.15);
+}
+
+.request-grid {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px;
+}
+@media (max-width: 980px) { .request-grid { grid-template-columns: repeat(2, minmax(0,1fr)); } }
+@media (max-width: 640px) { .request-grid { grid-template-columns: 1fr; } }
+
+.request-card { padding: 15px 16px; margin-bottom: 0; }
+.request-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.request-ref { font-size: .92rem; color: var(--ink-600); display: flex;
+  flex-direction: column; gap: 2px; }
+.request-current { margin: 8px 0; font-size: .9rem; }
+.inline-request-form { display: flex; align-items: flex-end; gap: 8px;
+  flex-wrap: wrap; margin-top: 6px; }
+.inline-request-form label { display: inline-flex; flex-direction: column;
+  gap: 5px; font-size: .84rem; color: var(--ink-600); flex: 1 1 160px; }
+.inline-request-form select { width: 100%; }
+.request-cancel { margin-top: 8px; }
+
+.empty-cycle { border: 2px dashed var(--line); box-shadow: none;
+  background: #fcfdfd; color: var(--ink-600); }
+
+.cycle-card { border-left: 5px solid var(--green-600); }
+.cycle-blocked { border-left-color: var(--red-600); }
+.cycle-head { display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.cycle-head h3 { margin: 0; }
+
+.assignment-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+.assignment-item {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  background: var(--green-050); border: 1px solid #cde8de;
+  border-radius: 10px; padding: 9px 13px; font-size: .96rem;
+}
+.assign-ref { min-width: 96px; color: var(--green-900); }
+.assign-from { color: var(--ink-600); }
+.assign-arrow { color: var(--orange-600); font-weight: 900; font-size: 1.1rem; }
+.assign-to { color: var(--green-900); }
+.cycle-warning { margin: 8px 0; padding: 10px 14px; font-size: .9rem; }
+
+.confirm-cycle-form { display: flex; align-items: center; gap: 14px;
+  flex-wrap: wrap; border-top: 1px dashed var(--line); padding-top: 14px; }
+.confirm-cycle-form .hint { margin: 0; }

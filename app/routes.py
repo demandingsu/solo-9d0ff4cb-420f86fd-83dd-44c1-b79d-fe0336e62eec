@@ -12,6 +12,15 @@ from flask import (
 )
 
 from .db import get_db
+from .swaps import (
+    SwapConfirmError,
+    SwapValidation,
+    build_swap_board,
+    cancel_request,
+    confirm_cycle,
+    save_schedule,
+    upsert_request,
+)
 from .services import (
     DuplicateActivePair,
     MatchGoneError,
@@ -480,3 +489,204 @@ def create_pairing():
 @bp.post("/matches/<int:match_id>/repait")
 def repair_alias_form(match_id: int):
     return re_pair(match_id)
+
+
+# --------------------------------------------------------------------------- #
+# 志愿裁判换班
+# --------------------------------------------------------------------------- #
+
+def _schedule_entries_from_form(conn) -> dict:
+    entries: dict[int, dict] = {}
+    ids = [r["id"] for r in conn.execute("SELECT id FROM group_matches ORDER BY id")]
+    for mid in ids:
+        entries[mid] = {
+            "start": _pick(request.form, f"start_{mid}", f"start_time_{mid}"),
+            "end": _pick(request.form, f"end_{mid}", f"end_time_{mid}"),
+            "referee": _pick(request.form, f"referee_{mid}", f"ref_{mid}"),
+        }
+    return entries
+
+
+def _schedule_entries_from_json(payload: dict) -> dict:
+    raw = payload.get("schedule", payload.get("entries", payload))
+    entries: dict[int, dict] = {}
+
+    if isinstance(raw, list):
+        for item in raw:
+            mid = int(item.get("match_id") or item.get("id"))
+            entries[mid] = {
+                "start": _pick(item, "start", "start_time"),
+                "end": _pick(item, "end", "end_time"),
+                "referee": _pick(item, "referee", "ref", "name"),
+            }
+        return entries
+
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            if not str(key).isdigit() or not isinstance(value, dict):
+                continue
+            mid = int(key)
+            entries[mid] = {
+                "start": _pick(value, "start", "start_time"),
+                "end": _pick(value, "end", "end_time"),
+                "referee": _pick(value, "referee", "ref", "name"),
+            }
+    return entries
+
+
+@bp.get("/swaps")
+def swaps_page():
+    board = build_swap_board(get_db())
+    return render_template(
+        "swaps.html", board=board, swap_error=None, error_code=None,
+        schedule_draft=None, posted_nodes=None,
+    )
+
+
+@bp.get("/referee-swaps")
+def swaps_page_alias():
+    return redirect(url_for("web.swaps_page"))
+
+
+@bp.get("/api/swaps")
+def api_swaps_state():
+    return jsonify(ok=True, board=build_swap_board(get_db()))
+
+
+@bp.post("/swaps/schedule")
+@bp.post("/api/swaps/schedule")
+def swaps_save_schedule():
+    conn = get_db()
+    js = wants_json()
+
+    if request.is_json:
+        entries = _schedule_entries_from_json(request.get_json(silent=True) or {})
+        require_all = bool((request.get_json(silent=True) or {}).get("require_complete"))
+    else:
+        entries = _schedule_entries_from_form(conn)
+        require_all = True
+
+    try:
+        saved = save_schedule(conn, entries, require_complete=require_all)
+    except SwapValidation as exc:
+        if js:
+            return jsonify(ok=False, error="validation_error",
+                           message=str(exc)), 400
+        board = build_swap_board(conn)
+        return render_template(
+            "swaps.html", board=board, swap_error=str(exc),
+            error_code="validation_error", schedule_draft=request.form,
+            posted_nodes=None,
+        ), 400
+
+    if js:
+        return jsonify(ok=True, saved_match_ids=saved,
+                       board=build_swap_board(conn))
+    flash("六场比赛的时间与初始裁判已保存。", "ok")
+    return redirect(url_for("web.swaps_page") + "#schedule")
+
+
+@bp.post("/swaps/requests")
+@bp.post("/api/swaps/requests")
+def swaps_upsert_request():
+    conn = get_db()
+    js = wants_json()
+    data = (request.get_json(silent=True) or {}) if request.is_json \
+        else request.form
+
+    source = _pick(data, "source_match_id", "source", "match_id", "from_match")
+    target = _pick(data, "target_match_id", "target", "to_match", "wants_match_id")
+
+    try:
+        row = upsert_request(conn, int(source), int(target))
+    except (SwapValidation, TypeError, ValueError) as exc:
+        message = str(exc) if isinstance(exc, SwapValidation) \
+            else "请选择要登记申请的场次与想换去的比赛。"
+        if js:
+            return jsonify(ok=False, error="validation_error",
+                           message=message), 400
+        flash(message, "err")
+        return redirect(url_for("web.swaps_page") + "#requests")
+
+    if js:
+        return jsonify(ok=True, request=dict(row),
+                       board=build_swap_board(conn))
+    flash(
+        f"第 {row['source_match_id']} 场裁判想换去第 "
+        f"{row['target_match_id']} 场的申请已登记/更新。",
+        "ok",
+    )
+    return redirect(url_for("web.swaps_page") + "#cycles")
+
+
+@bp.post("/swaps/requests/<int:source_id>/cancel")
+def swaps_cancel_request(source_id: int):
+    conn = get_db()
+    ok = cancel_request(conn, source_id)
+    if wants_json():
+        return jsonify(ok=ok, board=build_swap_board(conn))
+    flash(
+        "该场的换班申请已撤下。" if ok else "该场没有现行换班申请。",
+        "ok" if ok else "err",
+    )
+    return redirect(url_for("web.swaps_page") + "#requests")
+
+
+def _extract_confirm_payload():
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+        token = _pick(data, "token", "cycle_token")
+        raw_nodes = data.get("nodes", data.get("matches", data.get("cycle")))
+        return token, raw_nodes
+    token = _pick(request.form, "token", "cycle_token")
+    # 模板提交逗号分隔的 nodes；同时兼容多值 nodes 列表
+    values = request.form.getlist("nodes")
+    if len(values) == 1:
+        raw_nodes = values[0]
+    elif values:
+        raw_nodes = values
+    else:
+        raw_nodes = request.form.get("cycle")
+    return token, raw_nodes
+
+
+@bp.post("/swaps/confirm")
+@bp.post("/api/swaps/confirm")
+def swaps_confirm():
+    conn = get_db()
+    js = wants_json()
+    token, raw_nodes = _extract_confirm_payload()
+
+    try:
+        result = confirm_cycle(conn, raw_nodes, token)
+    except SwapValidation as exc:
+        if js:
+            return jsonify(ok=False, error="validation_error",
+                           message=str(exc)), 400
+        board = build_swap_board(conn)
+        return render_template(
+            "swaps.html", board=board, swap_error=str(exc),
+            error_code="validation_error", schedule_draft=None,
+            posted_nodes=raw_nodes,
+        ), 400
+    except SwapConfirmError as exc:
+        if js:
+            return jsonify(ok=False, error=exc.code, code=exc.code,
+                           message=str(exc), detail=exc.detail), 409
+        board = build_swap_board(conn)
+        return render_template(
+            "swaps.html", board=board, swap_error=str(exc),
+            error_code=exc.code, schedule_draft=None,
+            posted_nodes=raw_nodes,
+        ), 409
+
+    node_text = "、".join(f"第 {i} 场" for i in result["nodes"])
+    if js:
+        return jsonify(ok=True, result=result,
+                       board=build_swap_board(conn))
+    flash(
+        f"换班成功：{node_text} 的裁判已一起更新，"
+        f"并撤下了 {result['withdrawn_requests']} 条相关申请。",
+        "ok",
+    )
+    return redirect(url_for("web.swaps_page") + "#cycles")
